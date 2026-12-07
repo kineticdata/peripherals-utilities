@@ -3,7 +3,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.kineticdata.filehub.adapters.cloud</groupId>
     <artifactId>kinetic-filehub-adapter-cloud</artifactId>
-    <version>1.0.5</version>
+    <version>1.0.6</version>
     <packaging>jar</packaging>
     <scm>
         <connection>scm:git:https://github.com/KineticCommunity/kinetic-filehub-adapter-cloud.git</connection>
@@ -48,7 +48,7 @@
         <dependency>
             <groupId>com.google.guava</groupId>
             <artifactId>guava</artifactId>
-            <version>18.0</version>
+            <version>33.7.2-jre</version>
             <type>jar</type>
         </dependency>
         <dependency>
