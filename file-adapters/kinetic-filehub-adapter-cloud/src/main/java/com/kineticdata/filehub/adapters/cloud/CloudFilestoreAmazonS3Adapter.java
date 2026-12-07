@@ -1,5 +1,6 @@
 package com.kineticdata.filehub.adapters.cloud;
 
+import com.google.inject.Module;
 import com.kineticdata.commons.v1.config.ConfigurableProperty;
 import com.kineticdata.commons.v1.config.ConfigurablePropertyMap;
 import java.io.FileInputStream;
@@ -7,10 +8,15 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.apache.commons.io.IOUtils;
 import org.jclouds.ContextBuilder;
 import org.jclouds.aws.s3.AWSS3Client;
+import org.jclouds.aws.s3.AWSS3ProviderMetadata;
 import org.jclouds.aws.s3.blobstore.options.AWSS3PutObjectOptions;
 import org.jclouds.blobstore.BlobStoreContext;
 import org.jclouds.http.HttpRequest;
@@ -18,11 +24,24 @@ import org.jclouds.io.MutableContentMetadata;
 import org.jclouds.io.payloads.BaseMutableContentMetadata;
 import org.jclouds.s3.domain.ObjectMetadata;
 import org.jclouds.s3.domain.S3Object;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class CloudFilestoreAmazonS3Adapter extends CloudFilestoreAdapter {
     
+    /** Static class logger. */
+    private static final Logger LOGGER = LoggerFactory.getLogger(CloudFilestoreAmazonS3Adapter.class);
+
     /** Defines the adapter display name. */
     public static final String NAME = "Amazon s3";
+
+    /**
+     * Regions that jclouds' aws-s3 provider has built-in endpoints for, read from jclouds itself.
+     * For these regions jclouds can look up a bucket's region and route to it, so the adapter
+     * leaves jclouds' region map alone (the 1.0.3 behaviour). Any other region (GovCloud, regions
+     * newer than the jclouds release) is pinned to an explicit endpoint.
+     */
+    static final Set<String> JCLOUDS_KNOWN_REGIONS = jcloudsKnownRegions();
     
     /** Defines the collection of property names for the adapter. */
     public static class Properties {
@@ -32,6 +51,7 @@ public class CloudFilestoreAmazonS3Adapter extends CloudFilestoreAdapter {
         public static final String SECRET_ACCESS_KEY = "Secret Access Key";
         public static final String REGION = "Region";
         public static final String ROOT_FOLDER = "Root Folder";
+        public static final String FIPS_ENDPOINT = "FIPS Endpoint";
     }
     
     /** 
@@ -55,8 +75,23 @@ public class CloudFilestoreAmazonS3Adapter extends CloudFilestoreAdapter {
         new ConfigurableProperty(Properties.REGION)
             .setIsRequired(false),
         new ConfigurableProperty(Properties.ROOT_FOLDER)
+            .setIsRequired(false),
+        new ConfigurableProperty(Properties.FIPS_ENDPOINT)
             .setIsRequired(false)
+            .setDescription("Use a FIPS 140-2 compliant S3 endpoint. Requires Region to be set "
+                + "and the region to support FIPS (e.g. us-gov-west-1, us-gov-east-1, us-east-1, "
+                + "us-east-2, us-west-1, us-west-2, ca-central-1).")
+            .addPossibleValues("Yes","No")
     );
+
+    /**
+     * Test hook, not a configurable property: when set, every request is sent to this endpoint
+     * (path-style), e.g. a local S3-compatible store in the smoke test.
+     */
+    String endpointOverride;
+
+    /** Test hook: extra jclouds modules, e.g. one that records requests instead of sending them. */
+    Iterable<Module> contextModules = Collections.<Module>emptySet();
     
     
     /*----------------------------------------------------------------------------------------------
@@ -73,6 +108,14 @@ public class CloudFilestoreAmazonS3Adapter extends CloudFilestoreAdapter {
     public void initialize(Map<String, String> propertyValues) {
         // Set the configurable properties
         properties.setValues(propertyValues);
+        // Report an unusable Region / FIPS Endpoint combination as soon as it is configured; every
+        // filestore operation also fails with the same message until it is corrected.
+        try {
+            buildOverrides();
+        } catch (IllegalArgumentException e) {
+            LOGGER.error("Amazon s3 filestore for bucket \"" + getContainer() + "\" is misconfigured: "
+                + e.getMessage());
+        }
     }
 
     /**
@@ -102,14 +145,13 @@ public class CloudFilestoreAmazonS3Adapter extends CloudFilestoreAdapter {
 
     @Override
     protected BlobStoreContext buildBlobStoreContext() {
-        java.util.Properties overrides = new java.util.Properties();
-        String region = properties.getValue(Properties.REGION);
-
-        if (region != null && !region.isEmpty()) {
-            String endpoint = "https://s3-"+region.trim()+".amazonaws.com";
-            overrides.setProperty("aws-s3.endpoint", endpoint);
-            overrides.setProperty("jclouds.regions", region.trim());
-            overrides.setProperty("jclouds.region." + region.trim() + ".endpoint", endpoint);
+        java.util.Properties overrides;
+        try {
+            overrides = buildOverrides();
+        } catch (IllegalArgumentException e) {
+            LOGGER.error("Amazon s3 filestore for bucket \"" + getContainer() + "\" is misconfigured: "
+                + e.getMessage());
+            throw e;
         }
 
         return ContextBuilder.newBuilder("aws-s3")
@@ -117,7 +159,86 @@ public class CloudFilestoreAmazonS3Adapter extends CloudFilestoreAdapter {
                 properties.getValue(Properties.ACCESS_KEY),
                 properties.getValue(Properties.SECRET_ACCESS_KEY))
             .overrides(overrides)
+            .modules(contextModules)
             .buildView(BlobStoreContext.class);
+    }
+
+    java.util.Properties buildOverrides() {
+        return buildOverrides(
+            properties.getValue(Properties.REGION),
+            "Yes".equals(properties.getValue(Properties.FIPS_ENDPOINT)),
+            endpointOverride);
+    }
+
+    /**
+     * Builds the jclouds overrides for the configured region.
+     *
+     * <ul>
+     *   <li>No region: no overrides; jclouds discovers the bucket's region.</li>
+     *   <li>A region jclouds knows, FIPS off: only the provider endpoint is set (dot-style). jclouds
+     *       still discovers the bucket's region and routes to its built-in endpoint for it, so the
+     *       requests are the same as 1.0.3's.</li>
+     *   <li>FIPS on, GovCloud, or a region jclouds doesn't know: the region is pinned, so every
+     *       request goes to {@code https://s3[-fips].<region>.amazonaws.com} and no bucket-location
+     *       lookup is sent to the commercial {@code s3.amazonaws.com} endpoint.</li>
+     * </ul>
+     *
+     * Dot-style endpoints exist for every standard AWS region and GovCloud; the legacy dash-style
+     * {@code s3-<region>} hosts don't (there is no {@code s3-us-east-1.amazonaws.com}). China
+     * regions (amazonaws.com.cn) are not supported.
+     *
+     * @throws IllegalArgumentException if the Region / FIPS Endpoint combination can't work
+     */
+    static java.util.Properties buildOverrides(String regionValue, boolean fips, String endpointOverride) {
+        java.util.Properties overrides = new java.util.Properties();
+        String region = regionValue == null ? "" : regionValue.trim().toLowerCase(Locale.ROOT);
+
+        if (region.contains("fips")) {
+            String suggested = region.replace("fips-", "").replace("-fips", "");
+            throw new IllegalArgumentException("Region \"" + regionValue.trim() + "\" is not an AWS "
+                + "region. FIPS pseudo-regions are not supported since kinetic-filehub-adapter-cloud "
+                + "1.0.6: set Region to \"" + suggested + "\" and FIPS Endpoint to \"Yes\".");
+        }
+
+        if (endpointOverride != null && !endpointOverride.isEmpty()) {
+            String pinnedRegion = region.isEmpty() ? "us-east-1" : region;
+            overrides.setProperty("aws-s3.endpoint", endpointOverride);
+            overrides.setProperty("jclouds.regions", pinnedRegion);
+            overrides.setProperty("jclouds.region." + pinnedRegion + ".endpoint", endpointOverride);
+            overrides.setProperty("jclouds.s3.virtual-host-buckets", "false");
+            return overrides;
+        }
+
+        if (region.isEmpty()) {
+            if (fips) {
+                throw new IllegalArgumentException("FIPS Endpoint is \"Yes\" but Region is blank: "
+                    + "set Region to the bucket's region (e.g. us-gov-west-1).");
+            }
+            return overrides;
+        }
+
+        String endpoint = "https://" + (fips ? "s3-fips." : "s3.") + region + ".amazonaws.com";
+        overrides.setProperty("aws-s3.endpoint", endpoint);
+        if (fips || !JCLOUDS_KNOWN_REGIONS.contains(region)) {
+            overrides.setProperty("jclouds.regions", region);
+            overrides.setProperty("jclouds.region." + region + ".endpoint", endpoint);
+        }
+        return overrides;
+    }
+
+    private static Set<String> jcloudsKnownRegions() {
+        Set<String> regions = new HashSet<>();
+        String configured = AWSS3ProviderMetadata.defaultProperties().getProperty("jclouds.regions", "");
+        for (String region : configured.split(",")) {
+            if (!region.trim().isEmpty()) {
+                regions.add(region.trim());
+            }
+        }
+        // jclouds models us-east-1 as "us-standard"
+        if (regions.contains("us-standard")) {
+            regions.add("us-east-1");
+        }
+        return Collections.unmodifiableSet(regions);
     }
 
     @Override
